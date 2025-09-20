@@ -1,0 +1,68 @@
+name: CD - Deploy to AKS
+
+on:
+  workflow_run:
+    workflows: ["CI - Build & Push"]
+    types: [completed]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    if: >
+      github.event.workflow_run.conclusion == 'success' &&
+      (github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+    steps:
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Set AKS context
+        uses: Azure/aks-set-context@v4
+        with:
+          resource-group: ${{ secrets.AZURE_RG }}
+          cluster-name: ${{ secrets.AKS_NAME }}
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Create namespace
+        run: |
+          kubectl create namespace "${{ vars.AKS_NAMESPACE }}" --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Apply manifests
+        run: |
+          kubectl apply -n "${{ vars.AKS_NAMESPACE }}" -f k8s/
+
+      - name: Pin images to the tested commit
+        env:
+          REGISTRY: ${{ vars.ACR_NAME }}.azurecr.io
+          TAG: ${{ github.event.workflow_run.head_sha }}
+          NS:  ${{ vars.AKS_NAMESPACE }}
+        run: |
+          kubectl -n "$NS" set image deploy/product-deployment product-service="$REGISTRY/product-service:$TAG" --record
+          kubectl -n "$NS" set image deploy/order-deployment   order-service="$REGISTRY/order-service:$TAG"   --record
+          kubectl -n "$NS" set image deploy/frontend           frontend="$REGISTRY/frontend:$TAG"             --record
+
+      - name: Wait for rollout
+        run: |
+          NS="${{ vars.AKS_NAMESPACE }}"
+          kubectl -n "$NS" rollout status deploy/product-deployment
+          kubectl -n "$NS" rollout status deploy/order-deployment
+          kubectl -n "$NS" rollout status deploy/frontend
+
+      - name: Show service External IPs
+        run: kubectl get svc -n "${{ vars.AKS_NAMESPACE }}" -o wide
